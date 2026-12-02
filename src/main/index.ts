@@ -8073,6 +8073,23 @@ async function runTerminalSmoke(): Promise<void> {
         if (!handle.paneId) return JSON.stringify({ ok: false, stage: 'pty-never-bound', trail })
         trail.push('pty ' + handle.paneId)
 
+        // Switching away unmounts this xterm element while the process keeps running. Switching
+        // back must force a full repaint even when fit() finds the same rows and columns; otherwise
+        // a WebGL canvas populated while detached can look incomplete until the window is resized.
+        let refreshes = 0
+        const realRefresh = handle.term.refresh.bind(handle.term)
+        handle.term.refresh = (start, end) => { refreshes++; realRefresh(start, end) }
+        const other = newTerminalTab()
+        store.getState().openTab(scratch.id, other)
+        await sleep(100)
+        store.getState().setActiveTab(scratch.id, tab.id)
+        for (let i = 0; i < 40 && (!handle.element.isConnected || refreshes === 0); i++) {
+          await sleep(100)
+        }
+        if (!handle.element.isConnected) return JSON.stringify({ ok: false, stage: 'terminal-not-reattached', trail })
+        if (refreshes === 0) return JSON.stringify({ ok: false, stage: 'terminal-not-repainted', trail })
+        trail.push('terminal repaint after tab return: ' + refreshes + 'x')
+
         const symbol = String.fromCodePoint(0xe5fa)
         await document.fonts.load("14px 'Symbols Nerd Font Mono'", symbol)
         const symbolFontLoaded = document.fonts.check("14px 'Symbols Nerd Font Mono'", symbol)
@@ -8088,6 +8105,7 @@ async function runTerminalSmoke(): Promise<void> {
 
         await sleep(900)
         trail.push('output before typing: ' + read().trim().length + ' chars')
+
 
         const active = document.activeElement
         const focused = !!(active && handle.element.contains(active))

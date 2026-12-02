@@ -10,6 +10,8 @@ import { remindsToSave } from './workspaces'
 import type { Terminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 import type { SearchAddon } from '@xterm/addon-search'
+import type { WebglAddon as WebglAddonApi } from '@xterm/addon-webgl'
+
 
 /**
  * xterm.js instances, owned outside React.
@@ -30,6 +32,10 @@ export interface TerminalHandle {
   paneId: string | null
   /** The single live onData subscription; replaced, never stacked. */
   input: { dispose: () => void } | null
+  /** Force every visible row through the active renderer, optionally rebuilding its glyph atlas. */
+  repaint: (clearTextureAtlas?: boolean) => void
+  /** Coalesce a repaint after a burst of pty output. */
+  repaintSoon: () => void
   /**
    * xterm's modifyOtherKeys level, as the program running here last set it (`CSI > 4 ; n m`).
    *
@@ -203,16 +209,41 @@ export async function ensureTerminal(key: string): Promise<TerminalHandle> {
     term.loadAddon(fit)
     term.open(element)
 
+    let webgl: WebglAddonApi | null = null
+    let repaintTimer: number | null = null
+
+    const repaint = (clearTextureAtlas = false): void => {
+      if (!element.isConnected || term.rows < 1) return
+      if (clearTextureAtlas) webgl?.clearTextureAtlas()
+      term.refresh(0, term.rows - 1)
+    }
+    const repaintSoon = (): void => {
+      if (repaintTimer !== null) return
+      // A TUI can emit several transport frames for one screen update. One full redraw after those
+      // settle catches stale WebGL rows without making every output frame rebuild the whole model.
+      repaintTimer = window.setTimeout(() => {
+        repaintTimer = null
+        repaint()
+      }, 80)
+    }
+
     // WebGL is the only renderer that keeps up with a firehose. It can lose its context (driver
-    // reset, too many live contexts); fall back rather than leaving a blank pane.
+    // reset, too many live contexts); fall back and immediately redraw rather than leaving a blank
+    // or partially painted pane until the next resize.
     try {
-      const webgl = new WebglAddon()
-      webgl.onContextLoss(() => {
-        webgl.dispose()
-        console.warn(`[terminal ${key}] WebGL context lost; falling back to the DOM renderer`)
+      const addon = new WebglAddon()
+      webgl = addon
+      addon.onContextLoss(() => {
+        if (webgl !== addon) return
+        addon.dispose()
+        webgl = null
+        console.warn(`[terminal ${key}] WebGL context lost; fell back to the DOM renderer`)
+        repaint()
       })
-      term.loadAddon(webgl)
+      term.loadAddon(addon)
     } catch (err) {
+      webgl?.dispose()
+      webgl = null
       console.warn(`[terminal ${key}] WebGL unavailable, using the DOM renderer:`, err)
     }
 
@@ -222,10 +253,13 @@ export async function ensureTerminal(key: string): Promise<TerminalHandle> {
       element,
       paneId: null,
       input: null,
+      repaint,
+      repaintSoon,
       modifyOtherKeys: 0,
       search: null,
       dispose: () => {
         handles.delete(key)
+        window.clearTimeout(repaintTimer ?? undefined)
         if (lastFocusedKey === key) lastFocusedKey = null
         handle.input?.dispose()
         term.dispose()
@@ -254,6 +288,26 @@ export function disposeTerminal(key: string): void {
   pendingStartDir.delete(key)
   handles.get(key)?.dispose()
 }
+let restoreRepaintFrame: number | null = null
+
+/**
+ * Chromium may keep a WebGL canvas while a window is occluded or its terminal tab is detached.
+ * Repaint every connected terminal once the window is visible again; detached terminals repair
+ * when their LeafView reattaches them instead.
+ */
+function repaintAfterRestore(): void {
+  if (restoreRepaintFrame !== null) return
+  restoreRepaintFrame = requestAnimationFrame(() => {
+    restoreRepaintFrame = null
+    for (const handle of handles.values()) handle.repaint(true)
+  })
+}
+
+window.addEventListener('focus', repaintAfterRestore)
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) repaintAfterRestore()
+})
+
 
 /**
  * Close one pane of a terminal tab: its process, its xterm, its place in the tree. The last pane
@@ -669,7 +723,7 @@ export function clearPaneSearch(key: string): void {
 export function writeToPane(paneId: string, data: string): void {
   for (const handle of handles.values()) {
     if (handle.paneId === paneId) {
-      handle.term.write(data)
+      handle.term.write(data, handle.repaintSoon)
       return
     }
   }

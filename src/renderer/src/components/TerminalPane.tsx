@@ -882,6 +882,10 @@ function LeafView({
       if (cancelled || !host.current) return
       host.current.appendChild(handle.element)
       handle.fit.fit()
+      // `fit` is a no-op when the row/column count is unchanged. The canvas may still have spent the
+      // detached interval receiving and rendering output, so invalidate every visible row and
+      // rebuild its WebGL atlas after the element is re-parented.
+      handle.repaint(true)
 
       if (leaf.paneId) {
         handle.paneId = leaf.paneId
@@ -989,6 +993,7 @@ function LeafView({
       const handle = getTerminal(key)
       if (!handle) return
       handle.fit.fit()
+      handle.repaint()
       if (handle.paneId) {
         void rpc['terminal:resize']({
           paneId: handle.paneId,
